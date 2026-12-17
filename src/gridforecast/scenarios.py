@@ -156,3 +156,89 @@ def summarize(r):
     return {"peak_demand_gw": r.demand.max() / 1000, "peak_net_load_gw": r.net_load.max() / 1000,
             "max_stress": top.score, "max_label": top.label,
             "hours_high_or_worse": int((r.score >= 60).sum())}
+    
+def current_grid_state(spark, region):
+    """Today's grid: average demand over the last 365 days, the latest trend value, and solar/wind capacity
+    (highest hourly output in the last 365 days)."""
+    d = spark.sql(f"""
+        SELECT AVG(demand_mwh) AS level, MAX(years_since_2019) AS yrs
+        FROM workspace.gridforecast_gold.features_hourly
+        WHERE region = '{region}' AND target_ok AND ts_utc >= (
+            SELECT MAX(ts_utc) - INTERVAL 365 DAYS FROM workspace.gridforecast_gold.features_hourly
+            WHERE region = '{region}' AND target_ok)""").first()
+    g = spark.sql(f"""
+        SELECT MAX(gen_solar_mwh) AS solar_cap, MAX(gen_wind_mwh) AS wind_cap
+        FROM workspace.gridforecast_silver.fuel_hourly
+        WHERE region = '{region}' AND ts_utc >= (
+            SELECT MAX(ts_utc) - INTERVAL 365 DAYS FROM workspace.gridforecast_silver.fuel_hourly
+            WHERE region = '{region}')""").first()
+    return {"level": float(d.level), "years_since_2019": float(d.yrs),
+            "solar_cap": float(g.solar_cap or 0), "wind_cap": float(g.wind_cap or 0)}
+
+
+def weather_year_frame(spark, region, year, state, first_month=6, last_month=8):
+    """A past summer's weather and calendar, placed on today's grid (demand level and solar/wind capacity)."""
+    start = pd.Timestamp(f"{year}-{first_month:02d}-01")
+    end = pd.Timestamp(f"{year}-{last_month:02d}-01") + pd.offsets.MonthBegin(1)
+    f = load_frame(spark, region, start, end)
+    win = (f.ts_utc >= start) & (f.ts_utc < end)
+    prev_year = f[(f.ts_utc < start) & (f.ts_utc >= start - pd.Timedelta(days=365))]
+
+    ratio = state["level"] / prev_year.demand_mwh.mean()
+    f.loc[~win, "demand_mwh"] = f.loc[~win, "demand_mwh"] * ratio        # history at today's level (feeds the lags)
+    f["anchor"] = state["level"]                                          # v3 regions: today's 365-day average
+    f.loc[win, "years_since_2019"] = state["years_since_2019"]            # v1 regions: today's trend value
+    for src in ("solar", "wind"):
+        old = prev_year[f"gen_{src}_mwh"].max()
+        if old and old > 0 and state[f"{src}_cap"] > 0:
+            f.loc[win, f"{src}_cap"] = f.loc[win, f"{src}_cap"] * state[f"{src}_cap"] / old
+    f = f[f.ts_utc >= start - pd.Timedelta(days=70)].reset_index(drop=True)
+    return f, start, end
+
+def run_many(jobs, demand_model, ren_model):
+    """Simulate many windows together (no input changes), with ONE demand-model call per day-step for all
+    of them. jobs: list of (key, frame, start, end). Returns {key: results DataFrame}."""
+    prep = []
+    for key, frame, start, end in jobs:
+        df = gf.recompute_temperature_features(frame.copy()).reset_index(drop=True)
+        win = ((df.ts_utc >= pd.Timestamp(start)) & (df.ts_utc < pd.Timestamp(end))).values
+        dem = df.demand_mwh.copy()
+        dem[win] = np.nan
+        prep.append({"key": key, "df": df, "win": win, "idx": np.where(win)[0], "dem": dem,
+                     "pred": pd.Series(np.nan, index=df.index)})
+
+    n_steps = max(int(np.ceil(len(p["idx"]) / 24)) for p in prep)
+    for step in range(n_steps):                                            # one day at a time, all jobs together
+        Xs, owners = [], []
+        for j, p in enumerate(prep):
+            block = p["idx"][step * 24:(step + 1) * 24]
+            if len(block) == 0:
+                continue
+            X = p["df"].loc[block].copy()
+            X[gf.LEVEL] = _demand_lags(p["dem"]).loc[block, gf.LEVEL].values
+            for c in gf.LEVEL:
+                X[f"{c}_rel"] = X[c] / X["anchor"]
+            Xs.append(X)
+            owners.append((j, block))
+        preds = np.asarray(demand_model.predict(gf.as_model_input(pd.concat(Xs), DEMAND_INPUT_COLS)))
+        pos = 0
+        for j, block in owners:
+            p = preds[pos:pos + len(block)]
+            pos += len(block)
+            prep[j]["pred"][block] = p
+            prep[j]["dem"][block] = p
+
+    windows = [p["df"][p["win"]] for p in prep]                             # renewables: one call for everything
+    rp = ren_model.predict(gf.as_model_input(pd.concat(windows), REN_INPUT_COLS))
+    out, pos = {}, 0
+    for p, R in zip(prep, windows):
+        n = len(R)
+        res = pd.DataFrame({"ts_utc": R.ts_utc.values, "ts_local": R.ts_local.values,
+                            "temperature_f": R.temperature_2m.values, "demand_actual": R.demand_mwh.values,
+                            "demand_model": p["pred"][p["win"]].values, "heat_adjustment": 0.0,
+                            "solar": rp["solar_mwh"].values[pos:pos + n], "wind": rp["wind_mwh"].values[pos:pos + n]})
+        res["demand"] = res.demand_model
+        res["net_load"] = res.demand - res.solar - res.wind
+        out[p["key"]] = res
+        pos += n
+    return out
