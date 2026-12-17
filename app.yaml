@@ -1,0 +1,8 @@
+command: ["streamlit", "run", "app/app.py"]
+env:
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: sql-warehouse
+  - name: LLM_ENDPOINT
+    value: databricks-gpt-oss-120b
+  - name: STREAMLIT_BROWSER_GATHER_USAGE_STATS
+    value: "false"
