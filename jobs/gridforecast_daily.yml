@@ -1,0 +1,48 @@
+resources:
+  jobs:
+    GridForecast_daily:
+      name: GridForecast daily
+      email_notifications:
+        on_failure:
+          - mounikateppola09@gmail.com
+      tasks:
+        - task_key: ingest
+          notebook_task:
+            notebook_path: /Workspace/Users/mounikateppola09@gmail.com/GridForecast/notebooks/16_daily_ingest
+            source: WORKSPACE
+          max_retries: 1
+          min_retry_interval_millis: 300000
+          disable_auto_optimization: false
+        - task_key: silver
+          depends_on:
+            - task_key: ingest
+          notebook_task:
+            notebook_path: /Workspace/Users/mounikateppola09@gmail.com/GridForecast/notebooks/04_silver_tables
+            source: WORKSPACE
+        - task_key: gold
+          depends_on:
+            - task_key: silver
+          notebook_task:
+            notebook_path: /Workspace/Users/mounikateppola09@gmail.com/GridForecast/notebooks/05_gold_features
+            source: WORKSPACE
+        - task_key: forecast
+          depends_on:
+            - task_key: gold
+          notebook_task:
+            notebook_path: /Workspace/Users/mounikateppola09@gmail.com/GridForecast/notebooks/17_daily_forecast
+            source: WORKSPACE
+        - task_key: monitoring
+          depends_on:
+            - task_key: forecast
+          notebook_task:
+            notebook_path: /Workspace/Users/mounikateppola09@gmail.com/GridForecast/notebooks/18_monitoring
+            source: WORKSPACE
+      queue:
+        enabled: true
+      performance_target: STANDARD
+      parent_path: /Workspace/Users/mounikateppola09@gmail.com
+      triggers:
+        - pause_status: UNPAUSED
+          schedule:
+            quartz_cron_expression: 0 47 5 * * ?
+            timezone_id: America/New_York
