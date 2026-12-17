@@ -1,4 +1,7 @@
+"""GridForecast multi-agent system built with LangGraph.
 
+router -> specialists (parallel) -> writer -> fact checker (retry once) -> answer
+"""
 import json
 import re
 from typing import Annotated, TypedDict
@@ -39,7 +42,7 @@ SPECIALISTS = {
         prompt="You are the scenario simulator. If no period is given, call find_peak_weeks for the region and the "
                "season that fits the question (summer for heat or cooling load, winter for cold) and replay the top "
                "week with run_what_if. For follow-up questions reuse the region and period from the conversation. "
-               "Report baseline and scenario exactly as returned."),
+               "Report baseline and scenario exactly as returned, including the replayed period."),
     "monitor": dict(
         when="How accurate GridForecast is, comparison with official forecasts, data freshness, delays or gaps.",
         tools=["get_accuracy", "get_data_health"],
@@ -51,13 +54,14 @@ SPECIALISTS = {
                "For actual demand records, peaks, averages or trends always use "
                "workspace.gridforecast_gold.demand_hourly_clean, never the raw silver table. "
                "If a query fails, read the error and fix the query."),
-    
 }
 
 WRITER = ("You are the writer for GridForecast. Write the final answer to the user's question using only the "
           "specialists' findings below (and the glossary for explanations). Start with a direct one-sentence answer, "
           "then the key numbers (short bullets, or a small table when comparing), and end with a one-line caveat only "
           "if the findings contain one. Keep it under about 200 words unless the user asks for detail. "
+          "For what-if results, always state which real period was replayed, with its start and end dates "
+          "(for example 2026-08-20 to 2026-08-26). "
           "Do not explain causes or mechanisms that the findings do not state. Comparison words (better, worse, "
           "higher, lower, comparable) must agree with the numbers they describe; say plainly where GridForecast is "
           "worse. If the findings say there is too little data to judge, say so instead of quoting those numbers. "
@@ -90,11 +94,18 @@ class State(TypedDict):
 
 _DATES = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?|\b\d{1,2}:\d{2}\b")
 _NUM = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
+_ASCII = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-",
+                        "\u2212": "-", "\u00a0": " ", "\u202f": " ", "\u2009": " "})
+
+
+def clean_text(text):
+    """Replace typographic hyphens, dashes and special spaces with plain ASCII."""
+    return (text or "").translate(_ASCII)
 
 
 def _numbers(text):
     out = []
-    for m in _NUM.findall(_DATES.sub(" ", text or "")):
+    for m in _NUM.findall(_DATES.sub(" ", clean_text(text))):
         try:
             out.append(float(m.replace(",", "")))
         except ValueError:
@@ -103,20 +114,21 @@ def _numbers(text):
 
 
 def _untraceable(draft, source):
-    """Numbers in the draft that cannot be traced to the source (allowing rounding, MW to GW,
+    """Numbers in the draft that cannot be traced to the source (allowing rounding, MW and GW conversion,
     differences and percent changes)."""
-    s = np.array(sorted(set(_numbers(source))))[:600]
-    cands = [s, s / 1000]
-    if len(s):
-        diff = np.abs(s[:, None] - s[None, :]).ravel()
-        nz = s[s != 0]
-        cands += [diff, diff / 1000, (np.abs(s[:, None] / nz[None, :] - 1) * 100).ravel()]
+    s = np.array(sorted(set(_numbers(source))))
+    cands = [s, s / 1000, s * 1000]                        # every source value, in any unit
+    p = s if len(s) <= 800 else np.unique(np.concatenate([s[:400], s[-400:]]))
+    if len(p):                                             # differences and % changes on a capped set
+        diff = np.abs(p[:, None] - p[None, :]).ravel()
+        nz = p[p != 0]
+        cands += [diff, diff / 1000, (np.abs(p[:, None] / nz[None, :] - 1) * 100).ravel()]
     c = np.concatenate(cands) if cands else np.array([])
     bad = []
     for x in sorted(set(_numbers(draft))):
         if x.is_integer() and (x < 10 or 1990 <= x <= 2100):
             continue
-        if c.size == 0 or not np.any(np.abs(c - x) <= 0.051 + 0.006 * x):
+        if c.size == 0 or not np.any(np.abs(c - x) <= max(0.051, 0.0002 * x)):
             bad.append(x)
     return bad
 
@@ -168,10 +180,10 @@ def build_graph(llm, tools):
         fix = (f"\n\nYour previous draft used numbers that are not in the findings: {state['check']}. "
                "Rewrite it using only numbers from the findings." if state["check"] else "")
         convo = "\n".join(f"{m.type}: {text_of(m)[:800]}" for m in _history(state))
-        draft = text_of(llm.invoke([
+        draft = clean_text(text_of(llm.invoke([
             SystemMessage(content=WRITER + "\n\nGlossary:\n" + GLOSSARY),
             HumanMessage(content=f"Conversation (the last user message is the question):\n{convo}\n\n"
-                                 f"Findings:\n{findings}{fix}")]))
+                                 f"Findings:\n{findings}{fix}")])))
         return {"draft": draft, "attempts": state["attempts"] + 1}
 
     def fact_check(state):
