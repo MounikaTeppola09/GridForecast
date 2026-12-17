@@ -1,4 +1,10 @@
+"""Tools for the GridForecast AI agents.
+
+Every tool reads data through run_sql(query) -> pandas DataFrame.
+In notebooks run_sql uses Spark; in the Databricks App it uses a SQL warehouse.
+"""
 import re
+import numpy as np
 import pandas as pd
 from langchain_core.tools import tool
 
@@ -34,8 +40,12 @@ TABLE_GUIDE = {
         "bias and range coverage. Column names contain %, so quote them with backticks, e.g. `ours_mape_%`.",
     f"{G}.monitoring_health": "Data freshness per region: hours of delay for demand, fuel mix and observed "
         "weather, and missing demand hours in the last 7 days.",
-    f"{S}.grid_hourly": "Hourly actual demand (demand_mwh) and the operator's official day-ahead forecast "
-        "(forecast_mwh) per region since 2019, timestamps in UTC.",
+    f"{S}.grid_hourly": "RAW hourly actual demand (demand_mwh) and the operator's official day-ahead forecast "
+        "(forecast_mwh) per region since 2019. Contains a few known bad data points: do not use it for demand "
+        "records, peaks or trends.",
+    f"{G}.demand_hourly_clean": "CLEANED hourly actual demand per region (region, ts_utc, ts_local, demand_mwh) "
+        "with bad data and single-hour spikes removed. Use this for demand records, peaks, averages and trends.",
+    f"{G}.features_hourly": "Model input table: hourly demand with ts_local, calendar and weather features per region.",
     f"{S}.fuel_hourly": "Hourly generation by fuel per region (gen_solar_mwh, gen_wind_mwh, ...), UTC.",
     f"{S}.weather_region_hourly": "Hourly observed weather averaged over each region's cities, UTC.",
     f"{G}.grid_stress_daily_history": "Historical daily grid stress scores per region (used to find past stress events).",
@@ -146,9 +156,16 @@ def make_tools(run_sql):
         try:
             where = "" if region.lower() == "all" else f"WHERE region = '{norm_region(region)}'"
             df = run_sql(f"SELECT * FROM {G}.monitoring_report {where} ORDER BY window_days, region")
-            live = _fmt(df) if not df.empty else "No live scored hours yet."
         except Exception:
+            df = pd.DataFrame()
+        if df.empty:
             live = "No live scored hours yet."
+        elif df.hours.max() < 72:
+            live = (f"Live monitoring started recently: at most {int(df.hours.max())} scored hours per region, "
+                    "too few to judge accuracy. Do not quote these live numbers; use the backtest instead.")
+        else:
+            df["enough_data"] = df.hours >= 72
+            live = "Rows with enough_data = False have too few hours to judge.\n" + _fmt(df)
         return f"Live monitoring:\n{live}\n\n{BACKTEST}"
 
     @tool
@@ -160,4 +177,135 @@ def make_tools(run_sql):
         except Exception as e:
             return f"Error: {e}"
 
-    return [describe_tables, query_data, get_tomorrow_outlook, get_hourly_forecast, get_accuracy, get_data_health]
+    @tool
+    def find_peak_weeks(region: str, season: str = "summer", year: int = 0) -> str:
+        """Find the highest-demand 7-day periods for a region in a season (summer, winter, spring or fall)
+        of a given year (0 = most recent season with complete data; winter 2026 = Dec 2025 to Feb 2026).
+        Use it to pick a real period to replay in run_what_if. Returns the top 3 non-overlapping weeks
+        with their local start date, average daily peak and highest peak in GW."""
+        try:
+            r = norm_region(region)
+            months = {"summer": (6, 7, 8), "winter": (12, 1, 2), "spring": (3, 4, 5), "fall": (9, 10, 11)}[season.lower()]
+            d = run_sql(f"""SELECT DATE(ts_local) AS day, MAX(demand_mwh) / 1000 AS peak_gw
+                            FROM {G}.demand_hourly_clean
+                            WHERE region = '{r}' AND MONTH(ts_local) IN {months}
+                            GROUP BY DATE(ts_local)""")
+            d["day"] = pd.to_datetime(d.day)
+            d["season_year"] = d.day.dt.year + ((season.lower() == "winter") & (d.day.dt.month == 12)).astype(int)
+            counts = d.groupby("season_year").size()
+            year = int(counts[counts >= 80].index.max()) if int(year) == 0 else int(year)
+            d = d[d.season_year == year].set_index("day").sort_index()[["peak_gw"]].asfreq("D")
+            roll = d.peak_gw.rolling(7, min_periods=6).mean().dropna()
+            picks = []
+            while len(picks) < 3 and not roll.empty:
+                end = roll.idxmax()
+                start = end - pd.Timedelta(days=6)
+                picks.append({"start_date": start.date(), "avg_daily_peak_gw": roll.max(),
+                              "highest_peak_gw": d.peak_gw[start:end].max()})
+                roll = roll[(roll.index < start - pd.Timedelta(days=6)) | (roll.index > end + pd.Timedelta(days=6))]
+            return f"{REGION_NAMES[r]}, {season} {year}:\n" + _fmt(pd.DataFrame(picks))
+        except Exception as e:
+            return f"Error: {str(e)[:600]}"
+
+    return [describe_tables, query_data, get_tomorrow_outlook, get_hourly_forecast, get_accuracy,
+            get_data_health, find_peak_weeks]
+
+
+# ---------------- What-if scenarios ----------------
+
+REGION_TZ = {"ERCO": "America/Chicago", "PJM": "America/New_York", "CISO": "America/Los_Angeles",
+             "MISO": "America/Chicago", "NYIS": "America/New_York", "ISNE": "America/New_York",
+             "SWPP": "America/Chicago", "BPAT": "America/Los_Angeles"}
+HEAT_SLOPE_GW_PER_F = {"ERCO": 1.04, "PJM": 2.26, "CISO": 0.91, "MISO": 1.73,
+                       "NYIS": 0.58, "ISNE": 0.46, "SWPP": 0.69, "BPAT": 0.10}     # Stage 7 estimates
+SEASON = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring", 5: "spring",
+          6: "summer", 7: "summer", 8: "summer", 9: "fall", 10: "fall", 11: "fall"}
+
+
+def stress_label(x):
+    return "Critical" if x >= 80 else "High" if x >= 60 else "Elevated" if x >= 40 else "Normal"
+
+
+def make_whatif_tool(run_sql, sc, load_frame_fn, demand_model, ren_model):
+    ctx = {}
+
+    def context(r):
+        if r not in ctx:
+            refs = run_sql(f"""SELECT season, ref_level, ref_ramp, date FROM {G}.stress_reference_levels
+                               WHERE region = '{r}' AND ref_level IS NOT NULL AND ref_ramp IS NOT NULL""")
+            refs = refs.sort_values("date").groupby("season")[["ref_level", "ref_ramp"]].last()
+            width = run_sql(f"""SELECT PERCENTILE_APPROX((upper_90 - lower_90) / pred_C, 0.5) AS w
+                                FROM {G}.forecast_final WHERE region = '{r}' AND YEAR(ts_utc) = 2025""").iloc[0, 0]
+            tmax = run_sql(f"SELECT MAX(temperature_2m) AS t FROM {G}.features_hourly WHERE region = '{r}'").iloc[0, 0]
+            last_wx = run_sql(f"SELECT MAX(ts_utc) AS t FROM {S}.weather_region_hourly WHERE region = '{r}'").iloc[0, 0]
+            ctx[r] = (refs, float(width), float(tmax), pd.Timestamp(last_wx))
+        return ctx[r]
+
+    def add_stress(res, refs, width):
+        d = res.copy()
+        d["season"] = pd.to_datetime(d.ts_local).dt.month.map(SEASON)
+        d = d.join(refs, on="season")
+        net_upper = d.net_load + d.demand * width / 2
+        ramp3 = d.net_load - d.net_load.shift(3)
+        level = pd.Series(np.asarray(sc.lin(net_upper / d.ref_level, 0.80, 1.10, 60), dtype=float), index=d.index)
+        ramp = pd.Series(np.asarray(sc.lin(ramp3 / d.ref_ramp, 0.50, 1.10, 25), dtype=float), index=d.index)
+        d["stress"] = level.fillna(0) + ramp.fillna(0)
+        d["date"] = pd.to_datetime(d.ts_local).dt.date
+        return d
+
+    def summary(d):
+        return {"peak demand (GW)": d.demand.max() / 1000,
+                "peak net load (GW)": d.net_load.max() / 1000,
+                "max stress": d.stress.max(),
+                "max stress label": stress_label(d.stress.max()),
+                "hours High or worse": int((d.stress >= 60).sum()),
+                "hours Critical": int((d.stress >= 80).sum())}
+
+    @tool
+    def run_what_if(region: str, start_date: str, days: int = 7, temp_change_f: float = 0.0,
+                    extra_load_gw: float = 0.0, solar_factor: float = 1.0, wind_factor: float = 1.0) -> str:
+        """Simulate a what-if scenario by replaying a real past period with changes, compared with the unchanged
+        baseline. temp_change_f: degrees F added to every hour (e.g. 5 = hotter, -8 = colder).
+        extra_load_gw: constant extra demand such as new data centers. solar_factor / wind_factor: 1.0 = unchanged,
+        0.5 = half the output, 0.3 = a 70% drop. start_date: YYYY-MM-DD (local date) between 2020-01-01 and about
+        3 days ago. days: 1 to 14. Returns peak demand, peak net load and grid stress, baseline vs scenario."""
+        try:
+            r = norm_region(region)
+            days = int(min(max(int(days), 1), 14))
+            temp_change_f = float(min(max(temp_change_f, -20), 20))
+            extra_load_gw = float(min(max(extra_load_gw, 0), 50))
+            solar_factor = float(min(max(solar_factor, 0), 3))
+            wind_factor = float(min(max(wind_factor, 0), 3))
+            refs, width, tmax, last_wx = context(r)
+            start = pd.Timestamp(start_date).tz_localize(REGION_TZ[r]).tz_convert("UTC").tz_localize(None)
+            end = start + pd.Timedelta(days=days)
+            if start < pd.Timestamp("2020-01-01") or end > last_wx:
+                return f"Error: the period must be between 2020-01-01 and {last_wx.date()} (observed weather needed)."
+
+            frame = load_frame_fn(r, start, end)
+            heat = dict(heat_slope_mw_per_f=HEAT_SLOPE_GW_PER_F[r] * 1000, train_max_temp=tmax)
+            base = sc.run_scenario(frame.copy(), start, end, demand_model, ren_model, **heat)
+            scen = sc.run_scenario(frame.copy(), start, end, demand_model, ren_model,
+                                   temp_delta=temp_change_f, extra_load_mw=extra_load_gw * 1000,
+                                   solar_factor=solar_factor, wind_factor=wind_factor, **heat)
+            b, s = add_stress(base, refs, width), add_stress(scen, refs, width)
+
+            comp = pd.DataFrame({"baseline": summary(b), "scenario": summary(s)})
+            daily = pd.DataFrame({
+                "peak_demand_base_gw": b.groupby("date").demand.max() / 1000,
+                "peak_demand_scen_gw": s.groupby("date").demand.max() / 1000,
+                "max_stress_base": b.groupby("date").stress.max().round(),
+                "max_stress_scen": s.groupby("date").stress.max().round()}).reset_index()
+            actual = base.demand_actual.max() / 1000 if "demand_actual" in base else float("nan")
+
+            return (f"What-if for {REGION_NAMES[r]}, {start_date} for {days} days. Changes: temperature "
+                    f"{temp_change_f:+.0f} F, extra load {extra_load_gw:.1f} GW, solar x{solar_factor:.2f}, "
+                    f"wind x{wind_factor:.2f}.\nActual peak demand in that period: {actual:.1f} GW.\n\n"
+                    f"{comp.to_string(float_format=lambda v: f'{v:.1f}')}\n\nBy day:\n{_fmt(daily)}\n"
+                    f"Notes: stress labels <40 Normal, 40-59 Elevated, 60-79 High, 80+ Critical. Heat above the "
+                    f"hottest recorded temperature ({tmax:.0f} F) adds {HEAT_SLOPE_GW_PER_F[r]} GW per F. "
+                    f"PJM and MISO peaks may be understated in extreme heat (model limitation).")
+        except Exception as e:
+            return f"Error: {str(e)[:600]}"
+
+    return run_what_if
